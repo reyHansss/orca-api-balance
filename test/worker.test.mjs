@@ -12,6 +12,7 @@ const destination = { url: 'https://example.invalid/balance', name: '中转余�
 const { keyForDestination } = await import('../src/providers/weekly.mjs');
 const secretSlot = await keyForDestination(destination);
 const demoKey = 'fixture-placeholder';
+const weeklyStatus = '中转余额 $43.7 54% 2d 16h';
 
 function host(t, options = {}) {
   const panels = new Map();
@@ -20,7 +21,8 @@ function host(t, options = {}) {
   const statusBar = [];
   const posts = [];
   const requests = [];
-  const ctx = { key: demoKey, protection: 'os-keyring', response: fixture('current'), ...options };
+  const ctx = { key: demoKey, protection: 'os-keyring', response: fixture('current'),
+    now: Date.parse('2034-05-06T09:30:00Z'), ...options };
   function register(map, id, handler) {
     map.set(id, handler);
     return { dispose() { map.delete(id); } };
@@ -46,13 +48,17 @@ function host(t, options = {}) {
       }
     }
   };
-  const timer = {};
+  const timers = new Map();
   t.mock.method(globalThis, 'setInterval', (fn, ms) => {
-    assert.equal(ms, 600000);
-    timer.fn = fn;
+    const timer = { fn, ms };
+    timers.set(ms, timer);
     return timer;
   });
-  const clear = t.mock.method(globalThis, 'clearInterval', token => assert.equal(token, timer));
+  t.mock.method(globalThis, 'clearInterval', timer => {
+    assert.equal(timers.get(timer.ms), timer);
+    timers.delete(timer.ms);
+  });
+  t.mock.method(Date, 'now', () => ctx.now);
   const network = t.mock.method(globalThis, 'fetch', async (_url, { headers }) => {
     requests.push(headers.Authorization);
     return Response.json(ctx.response);
@@ -63,28 +69,69 @@ function host(t, options = {}) {
     await deactivate();
     assert.equal(commands.size, 0);
     assert.equal(panels.size, 0);
-    assert.ok(clear.mock.callCount() >= 1);
+    assert.equal(timers.size, 0);
     assert.ok(!JSON.stringify([statusBar, posts, [...data]]).includes(demoKey));
   });
-  return { api, data, commands, ctx, statusBar, posts, requests, timer, network, rpc };
+  return { api, data, commands, ctx, statusBar, posts, requests, timers, network, rpc };
 }
 
 test('real manifest entry starts, polls every ten minutes, posts updates and implements the status bar command', async t => {
   const h = host(t);
   assert.equal((await h.rpc('refresh')).short, '中转余额 · 7天 $43.7');
+  assert.equal(h.statusBar.at(-1).text, weeklyStatus);
+  assert.equal(h.statusBar.at(-1).tooltip, 'Refresh');
+  assert.equal(manifest.contributes.statusBarItems[0].tooltip, 'Refresh');
+  assert.equal(manifest.contributes.statusBarItems[0].icon, undefined);
   assert.equal(h.requests.length, 1);
-  h.ctx.response.seats[0].windows['7d'].remaining_usd = '0.00000000';
-  h.timer.fn();
+  h.ctx.response.seats[0].windows['7d'].remaining_usd = '11.25000000';
   await h.rpc('refresh');
-  assert.equal(h.statusBar.at(-1).text, '中转余额 · 7天 $0.0');
+  assert.equal(h.statusBar.at(-1).text, '中转余额 $11.3 14% 2d 16h');
+  h.ctx.response.seats[0].windows['7d'].remaining_usd = '0.00000000';
+  h.timers.get(600_000).fn();
+  await h.rpc('refresh');
+  assert.equal(h.statusBar.at(-1).text, '中转余额 $0.0 0% 2d 16h');
   assert.equal(h.statusBar.at(-1).tone, 'warning');
-  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests.length, 3);
   h.ctx.response.seats[0].windows['7d'].remaining_usd = '-0.25000000';
   const command = manifest.contributes.statusBarItems[0].command;
-  assert.equal(await h.commands.get(command)(), '中转余额 · 7天 -$0.3');
+  assert.equal(await h.commands.get(command)(), '中转余额 -$0.3 0% 2d 16h');
   assert.equal(h.statusBar.at(-1).tone, 'danger');
   assert.ok(h.posts.every(post => post.id === 'balance.changed'));
   assert.ok(!JSON.stringify(h.rpc('snapshot')).includes(demoKey));
+});
+
+test('the status bar counts down locally to the weekly reset and handles a missing reset', async t => {
+  const h = host(t);
+  const week = h.ctx.response.seats[0].windows['7d'];
+  const reset = Date.parse(week.resets_at);
+  h.ctx.now = reset - 92 * 60_000;
+  await h.rpc('configure', { ...destination, name: 'Cheese' });
+  const fetches = h.requests.length;
+  const tick = h.timers.get(60_000).fn;
+  assert.equal(h.statusBar.at(-1).text, 'Cheese $43.7 54% 1h 32m');
+  h.ctx.now += 60_000;
+  await tick();
+  assert.match(h.statusBar.at(-1).text, /1h 31m$/);
+  h.ctx.now = reset - 1;
+  await tick();
+  assert.match(h.statusBar.at(-1).text, /<1m$/);
+  h.ctx.now = reset;
+  await tick();
+  assert.equal(h.statusBar.at(-1).text, 'Cheese $43.7 Pending');
+  assert.equal(h.statusBar.at(-1).tone, 'warning');
+  const updates = h.statusBar.length;
+  await tick();
+  assert.equal(h.statusBar.length, updates);
+  assert.equal(h.requests.length, fetches);
+  week.resets_at = null;
+  await h.rpc('refresh');
+  assert.equal(h.statusBar.at(-1).text, 'Cheese $43.7 54%');
+  week.total_usd = '0.00000000';
+  await h.rpc('refresh');
+  assert.equal(h.statusBar.at(-1).text, 'Cheese $43.7');
+  Object.assign(week, { status: 'pending_refresh', resets_at: new Date(reset).toISOString() });
+  await h.rpc('refresh');
+  assert.equal(h.statusBar.at(-1).text, 'Cheese $43.7 Pending');
 });
 
 test('a sole seat is bound across restarts, expansion to multiple requires confirmation; disappearing never switches', async t => {
@@ -170,7 +217,7 @@ test('coalesces overlapping refreshes and discards a late previous-key response'
   await Promise.all([first, second, changed]);
   assert.equal(h.network.mock.callCount(), 2);
   assert.equal(h.rpc('snapshot').kind, 'unconfigured');
-  assert.ok(h.statusBar.every(item => !item.text.includes('请选择席位')));
+  assert.ok(h.statusBar.every(item => !item.text.includes('Select seat')));
 });
 
 test('a storage failure cannot present an unremembered seat as selected', async t => {
@@ -185,10 +232,11 @@ test('a storage failure cannot present an unremembered seat as selected', async 
   assert.equal(h.rpc('snapshot').kind, 'choose');
 });
 
-test('snapshot carries the status bar tone and reports a failed status bar update instead of hiding it', async t => {
+test('snapshot keeps the panel tone and reports a failed status bar update', async t => {
   const h = host(t);
   const ok = await h.rpc('refresh');
-  assert.equal(ok.tone, h.statusBar.at(-1).tone);
+  assert.equal(ok.tone, 'success');
+  assert.equal(h.statusBar.at(-1).tone, 'success');
   assert.equal(ok.facts.amount, '$43.7');
   assert.equal(ok.facts.statusBar, null);
   const call = h.api.host.call;
@@ -307,24 +355,25 @@ test('two accounts at one URL keep isolated credentials, refresh independently a
     assert.equal(headers.Authorization, 'Bearer second-fixture');
     return rejectSecond ? new Response(null, { status: 401 }) : Response.json({ data: { wallet: 25 } });
   });
-  const both = '中转余额 · 7天 $43.7 ｜ 备用 · 余额 $25.0';
+  const both = `${weeklyStatus} ｜ 备用 · 余额 $25.0`;
   assert.equal(await h.rpc('refreshAll'), both);
   assert.equal(h.statusBar.at(-1).text, both);
+  assert.equal(h.statusBar.at(-1).tooltip, 'Refresh');
   await deactivate();
   activate(h.api);
   assert.equal(await h.rpc('refreshAll'), both);
   rejectSecond = true;
-  assert.match(await h.rpc('refreshAll'), /7天 \$43.7 ｜ 备用 · 余额 查询失败/);
+  assert.equal(await h.rpc('refreshAll'), `${weeklyStatus} ｜ 备用 · 余额 查询失败`);
   const hidden = await h.rpc('configure', { ...second, profileId, showInBar: false });
   assert.equal(hidden.platforms.length, 2);
-  assert.equal(h.statusBar.at(-1).text, '中转余额 · 7天 $43.7');
+  assert.equal(h.statusBar.at(-1).text, weeklyStatus);
   await h.rpc('remove', { profileId });
   assert.equal(secrets.has(accountKey), false);
   assert.equal(secrets.get(secretSlot), demoKey);
   assert.equal(h.rpc('snapshot').platforms.length, 1);
   await deactivate();
   activate(h.api);
-  assert.equal(await h.rpc('refreshAll'), '中转余额 · 7天 $43.7');
+  assert.equal(await h.rpc('refreshAll'), weeklyStatus);
   await h.rpc('remove', { profileId: 'primary' });
   assert.equal(h.rpc('snapshot').platforms.length, 0);
 });
@@ -386,6 +435,6 @@ test('a long platform list fits host display limits while retaining every panel 
   await h.rpc('refresh');
   await Promise.all(Array.from({ length: 6 }, (_, i) => h.rpc('add', { ...destination, name: `平台 ${i}` })));
   assert.equal(h.rpc('snapshot').platforms.length, 7);
-  assert.ok(h.statusBar.every(row => row.text.length <= 64 && row.tooltip.length <= 256));
+  assert.ok(h.statusBar.every(row => row.text.length <= 64 && row.tooltip === 'Refresh'));
   assert.match(h.statusBar.at(-1).text, /\+\d+$/);
 });

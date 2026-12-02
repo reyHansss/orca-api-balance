@@ -40,7 +40,7 @@ export function money(value) {
   const magnitude = units < 0n ? -units : units;
   const tenths = (magnitude + 5_000_000n) / 10_000_000n;
   const sign = units < 0n ? '-' : '';
-  return { display: `${sign}$${tenths / 10n}.${tenths % 10n}`, sign: units < 0n ? -1 : units > 0n ? 1 : 0 };
+  return { display: `${sign}$${tenths / 10n}.${tenths % 10n}`, sign: units < 0n ? -1 : units > 0n ? 1 : 0, units };
 }
 
 const beijingFormat = new Intl.DateTimeFormat('sv-SE', {
@@ -77,15 +77,18 @@ function weekly(win, asOf) {
   }
   const remaining = money(win.remaining_usd);
   const current = win.status === 'current';
-  const total = money(win.total_usd).display;
+  const total = money(win.total_usd);
+  const percent = total.units > 0n ? Number((remaining.units * 100n + total.units / 2n) / total.units) : null;
   const validUntil = current || win.valid_until !== null ? beijing(win.valid_until) : null;
   if (current && utcSortKey(asOf) >= utcSortKey(win.valid_until)) throw new Error('账本已过期');
   return {
     kind: current ? ({ '-1': 'negative', 0: 'zero', 1: 'current' })[remaining.sign] : 'ledger',
     remaining: remaining.display,
-    total,
+    total: total.display,
+    remainingPercent: percent === null ? null : Math.min(100, Math.max(0, percent)),
     validUntil,
-    reset: win.resets_at === null ? null : beijing(win.resets_at)
+    reset: win.resets_at === null ? null : beijing(win.resets_at),
+    resetUtc: win.resets_at
   };
 }
 
@@ -112,13 +115,15 @@ export function parseBalance(body) {
 // Structured presentation fields for the panel. Every value comes from the parsed response or is null.
 const noFacts = {
   station: DEFAULT_DISPLAY_NAME, amount: null, amountLabel: null, total: null, totalLabel: null, validUntil: null,
-  reset: null, asOf: null, asOfUtc: null, seat: null, statusBar: null
+  reset: null, resetUtc: null, remainingPercent: null, asOf: null, asOfUtc: null, seat: null, statusBar: null
 };
 
 export function view(kind, short, title, rows = [], facts = {}) {
+  const station = facts.station || DEFAULT_DISPLAY_NAME;
+  const label = facts.mode === 'account' ? '余额' : facts.mode === 'subscription' ? '月卡' : '7天';
   return {
-    kind, short: `${facts.station || DEFAULT_DISPLAY_NAME} · ${facts.mode === 'account' ? '余额' : facts.mode === 'subscription' ? '月卡' : '7天'} ${short}`, title, rows,
-    tooltip: [facts.station || DEFAULT_DISPLAY_NAME, title, ...rows.map(([label, value]) => `${label}　${value}`)].join('\n'),
+    kind, short: `${station} · ${label} ${short}`, title, rows,
+    tooltip: [station, title, ...rows.map(([label, value]) => `${label}　${value}`)].join('\n'),
     facts: { ...noFacts, ...facts }
   };
 }
@@ -161,7 +166,9 @@ export function seatView(balance, selected, displayName = DEFAULT_DISPLAY_NAME) 
     total: week.total ?? null,
     totalLabel: week.total === undefined ? null : week.kind === 'config' ? '席位配置总额' : `${old || '账本'}总额`,
     validUntil: week.validUntil ?? null,
-    reset: amount === null ? null : week.reset ?? null
+    reset: amount === null ? null : week.reset ?? null,
+    resetUtc: week.resetUtc ?? null,
+    remainingPercent: week.remainingPercent ?? null
   });
 }
 

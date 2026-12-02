@@ -18,8 +18,8 @@
     "panels": [{ "id": "balance", "title": "中转余额", "entry": "panel/index.html", "icon": "gauge" }],
     "statusBarItems": [{
       "id": "weekly",
-      "text": "中转余额 · 未配置",
-      "tooltip": "打开中转余额面板配置接口",
+      "text": "Set up",
+      "tooltip": "Refresh",
       "command": "refresh"
     }]
   }

@@ -2,8 +2,33 @@ import { createPlatform, platformKeys } from './platform.mjs';
 import { keyForDestination, normalizeDestination } from './providers/weekly.mjs';
 
 const INDEX = 'balance.platforms';
-const POLL_MS = 10 * 60_000;
+const MINUTE_MS = 60_000;
+const POLL_MS = 10 * MINUTE_MS;
+const weeklyMessages = {
+  loading: 'Loading', unconfigured: 'Set up', empty: 'No seats', choose: 'Select seat',
+  missing: 'Seat missing', config: 'Pending', unknown: 'Unknown', error: 'Error'
+};
 let stop;
+
+function resetCountdown(ms) {
+  const minutes = Math.floor(ms / MINUTE_MS);
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours) return `${hours}h ${minutes % 60}m`;
+  return minutes ? `${minutes}m` : '<1m';
+}
+
+function weeklyStatus({ facts, kind, tone }, now) {
+  const { amount, resetUtc, remainingPercent } = facts;
+  if (amount === null) return { text: weeklyMessages[kind] ?? 'Unknown', tone };
+  const remaining = resetUtc === null ? null : Date.parse(resetUtc) - now;
+  if (kind === 'ledger' || (remaining !== null && remaining <= 0)) {
+    return { text: `${amount} Pending`, tone: tone === 'danger' ? tone : 'warning' };
+  }
+  const percent = remainingPercent === null ? '' : ` ${remainingPercent}%`;
+  const countdown = remaining === null ? '' : ` ${resetCountdown(remaining)}`;
+  return { text: `${amount}${percent}${countdown}`, tone };
+}
 
 function clip(text, limit) {
   if (text.length <= limit) return text;
@@ -38,6 +63,7 @@ export default function activate(orca) {
   let closed = false;
   let edits = Promise.resolve();
   let statusWrites = Promise.resolve();
+  let lastStatus;
 
   function summaries() {
     return Array.from(platforms, ([id, platform]) => {
@@ -47,16 +73,31 @@ export default function activate(orca) {
   }
 
   function status() {
-    const all = summaries();
-    const configured = all.filter(row => row.name);
-    const rows = configured.length ? configured.filter(row => row.showInBar) : all.slice(0, 1);
+    const all = Array.from(platforms.values(), platform => platform.snapshot());
+    const configured = all.filter(state => state.destination);
+    const visible = configured.length ? configured.filter(state => state.destination.showInBar !== false) : all.slice(0, 1);
+    const now = Date.now();
+    const rows = visible.map(state => {
+      const name = state.destination?.name;
+      if (state.facts.mode === 'account' || state.facts.mode === 'subscription') {
+        return { name, short: state.short, tone: state.tone };
+      }
+      const { text, tone } = weeklyStatus(state, now);
+      return { name, short: name ? `${name} ${text}` : text, tone };
+    });
     const tone = ['danger', 'warning', 'neutral', 'success'].find(value => rows.some(row => row.tone === value));
     return { id: 'weekly', visible: rows.length > 0, tone: tone ?? 'neutral',
-      text: statusText(rows), tooltip: clip(rows.map(row => rows.length === 1 ? row.tooltip : row.short).join(' ｜ '), 256) };
+      text: statusText(rows), tooltip: 'Refresh' };
   }
 
-  function updateStatus() {
-    const write = statusWrites.then(() => closed ? undefined : orca.host.call('statusBar.update', status()));
+  function updateStatus(countdownOnly = false) {
+    const write = statusWrites.then(async () => {
+      if (closed || (countdownOnly && !lastStatus)) return;
+      const next = status();
+      if (countdownOnly && Object.keys(next).every(key => next[key] === lastStatus[key])) return;
+      await orca.host.call('statusBar.update', next);
+      lastStatus = next;
+    });
     statusWrites = write.catch(() => {});
     return write;
   }
@@ -160,10 +201,12 @@ export default function activate(orca) {
   subscriptions.push(orca.commands.register('refresh', refreshAll));
   const poll = () => { void refreshAll().catch(() => {}); };
   const timer = setInterval(poll, POLL_MS);
+  const countdownTimer = setInterval(() => updateStatus(true).catch(() => {}), MINUTE_MS);
   poll();
   stop = async () => {
     closed = true;
     clearInterval(timer);
+    clearInterval(countdownTimer);
     for (const sub of subscriptions) sub.dispose();
     const closeAll = () => Promise.all(Array.from(platforms.values(), platform => platform.close()));
     // Abort in-flight requests first so a pending add/remove settles instead of waiting out its

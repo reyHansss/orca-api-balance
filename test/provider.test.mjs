@@ -31,6 +31,7 @@ test('displays only 7d remaining and labels server and reset times in Beijing', 
   assert.deepEqual(state.facts, {
     station: '中转余额', amount: '$43.7', amountLabel: '7 天剩余',
     total: '$81.3', totalLabel: '账本总额', validUntil: '2034-05-09 09:30:00', reset: '2034-05-09 09:30:00',
+    resetUtc: '2034-05-09T01:30:00Z', remainingPercent: 54,
     asOf: '2034-05-06 17:08:07', asOfUtc: '2034-05-06T09:08:07.654321Z',
     seat: '租约 701 · 席位 1（ID 2101）', statusBar: null
   });
@@ -43,7 +44,7 @@ test('tooltip shows 7d total and ledger valid_until separately from resets_at, w
     total_usd: '80.95000000', valid_until: '2034-05-08T15:00:00Z', resets_at: '2034-05-08T16:00:00Z'
   });
   const state = describe(body);
-  assert.equal(state.short, '中转余额 · 7天 $43.7', 'status bar stays concise');
+  assert.equal(state.short, '中转余额 · 7天 $43.7');
   const lines = state.tooltip.split('\n');
   assert.deepEqual(lines.slice(4, 7), [
     '账本总额 total_usd　$81.0',
@@ -53,6 +54,7 @@ test('tooltip shows 7d total and ledger valid_until separately from resets_at, w
   assert.equal(lines[3], '已入账剩余　$43.7', 'remaining stays ahead of total');
   assert.equal(state.facts.validUntil, '2034-05-08 23:00:00');
   assert.equal(state.facts.reset, '2034-05-09 00:00:00');
+  assert.equal(state.facts.resetUtc, '2034-05-08T16:00:00Z');
 
   const model = parseBalance(fixture('multiple'));
   const ledger = seatView(model, { id: '2102', confirmed: true });
@@ -63,6 +65,17 @@ test('tooltip shows 7d total and ledger valid_until separately from resets_at, w
   const noValidity = seatView(parseBalance(pending), { id: '2102', confirmed: true });
   assert.doesNotMatch(noValidity.tooltip, /valid_until/);
   assert.equal(noValidity.facts.validUntil, null);
+});
+
+test('quota percentage uses unrounded amounts and requires a positive total', () => {
+  const body = fixture('current');
+  const week = body.seats[0].windows['7d'];
+  for (const [remaining, total, percent] of [
+    ['0.04500000', '0.07500000', 60], ['100.00000000', '81.25000000', 100], ['1.00000000', '0.00000000', null]
+  ]) {
+    Object.assign(week, { remaining_usd: remaining, total_usd: total });
+    assert.equal(describe(body).facts.remainingPercent, percent);
+  }
 });
 
 test('presentation facts never invent an amount, reset or time the response did not provide', () => {
@@ -85,6 +98,7 @@ test('presentation facts never invent an amount, reset or time the response did 
   const body = fixture('current');
   Object.assign(body.seats[0].windows['7d'], { resets_at: null });
   assert.equal(describe(body).facts.reset, null);
+  assert.equal(describe(body).facts.resetUtc, null);
   body.seats[0].windows['7d'].remaining_usd = null;
   const unknown = describe(body);
   assert.deepEqual([unknown.kind, unknown.facts.amount, unknown.facts.total, unknown.facts.validUntil], ['unknown', null, null, null]);
