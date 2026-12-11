@@ -4,6 +4,7 @@ import { keyForDestination, normalizeDestination } from './providers/weekly.mjs'
 const INDEX = 'balance.platforms';
 const MINUTE_MS = 60_000;
 const POLL_MS = 10 * MINUTE_MS;
+const SHUTDOWN_GRACE_MS = 1_000;
 const weeklyMessages = {
   loading: 'Loading', unconfigured: 'Set up', empty: 'No seats', choose: 'Select seat',
   missing: 'Seat missing', config: 'Pending', unknown: 'Unknown', error: 'Error'
@@ -175,7 +176,9 @@ export default function activate(orca) {
     if (!platforms.size && !closed) await register(ids[0]).refresh();
     await Promise.allSettled([keys.seatKey, keys.destinationKey].map(key => orca.host.call('storage.delete', { key })));
     await updateStatus().catch(() => {});
-    await Promise.resolve().then(() => orca.panels.post('balance.changed', {})).catch(() => {});
+    await Promise.resolve().then(() => {
+      if (!closed) return orca.panels.post('balance.changed', {});
+    }).catch(() => {});
     return snapshot();
   }
 
@@ -208,13 +211,17 @@ export default function activate(orca) {
     clearInterval(timer);
     clearInterval(countdownTimer);
     for (const sub of subscriptions) sub.dispose();
-    const closeAll = () => Promise.all(Array.from(platforms.values(), platform => platform.close()));
-    // Abort in-flight requests first so a pending add/remove settles instead of waiting out its
-    // request deadline, then close anything that edit registered before it saw `closed`.
-    await closeAll();
-    await edits;
-    await closeAll();
-    await statusWrites;
+    const closing = Array.from(platforms.values(), platform => platform.close());
+    let deadline;
+    try {
+      // Orca allows two seconds for shutdown, including when host calls stall.
+      await Promise.race([
+        Promise.all([...closing, edits, statusWrites]),
+        new Promise(resolve => { deadline = setTimeout(resolve, SHUTDOWN_GRACE_MS); })
+      ]);
+    } finally {
+      clearTimeout(deadline);
+    }
   };
 }
 

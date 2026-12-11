@@ -262,6 +262,35 @@ test('deactivation aborts the request, releases handlers and prevents late updat
   assert.equal(h.posts.length, 0);
 });
 
+test('deactivation finishes even if Orca never answers a pending status bar update', async t => {
+  const h = host(t);
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const call = h.api.host.call;
+  h.api.host.call = (method, params) => {
+    if (method !== 'statusBar.update') return call(method, params);
+    started.resolve();
+    return reply.promise;
+  };
+  const refresh = h.rpc('refresh');
+  await started.promise;
+
+  const shutdown = deactivate();
+  const watchdog = new AbortController();
+  try {
+    const result = await Promise.race([
+      shutdown.then(() => 'closed'),
+      delay(1500, 'stuck', { signal: watchdog.signal })
+    ]);
+    assert.equal(result, 'closed');
+  } finally {
+    watchdog.abort();
+    reply.resolve({ ok: true });
+    await Promise.all([refresh, shutdown]);
+  }
+  assert.equal(h.posts.length, 0);
+});
+
 
 test('a new destination never receives the saved key for the previous URL', async t => {
   const h = host(t);
